@@ -79,6 +79,9 @@ class pdb
 	private $table;
 	public $pdo;
 	private $driver;
+	private $sheets_service; // Google Sheets service object
+	private $spreadsheet_id; // Google Sheets spreadsheet ID
+	private $sheet_range; // Google Sheets range (e.g., "Sheet1")
 
 	private function pdo_args($params, $omitdbname = False)
 	{
@@ -137,9 +140,38 @@ class pdb
 		return $pdo;
 	}
 
+	private function connect_googlesheets($config)
+	{
+		if (empty($config['auth_json'])) {
+			throw new \Exception('auth_json parameter required for Google Sheets connection');
+		}
+		if (empty($config['spreadsheet_id'])) {
+			throw new \Exception('spreadsheet_id parameter required for Google Sheets connection');
+		}
+
+		// Initialize Google Client
+		$client = new \Google_Client();
+		$client->setApplicationName('PDB Google Sheets');
+		$client->setScopes([\Google_Service_Sheets::SPREADSHEETS]);
+		$client->setAuthConfig($config['auth_json']);
+		$client->setAccessType('offline');
+
+		// Create Sheets service
+		$service = new \Google_Service_Sheets($client);
+
+		return array(
+			'service' => $service,
+			'spreadsheet_id' => $config['spreadsheet_id'],
+			'sheet_range' => !empty($config['sheet_range']) ? $config['sheet_range'] : 'Sheet1'
+		);
+	}
+
 	public function connect($pdo, $table = NULL, $schema = NULL, $driver = NULL)
 	{
 		if ($pdo instanceof pdb) {
+			if ($pdo->driver == 'googlesheets') {
+				return(new self($pdo->driver, NULL, $table, $schema, $pdo->sheets_service, $pdo->spreadsheet_id, $pdo->sheet_range));
+			}
 			return(new self($pdo->driver, $pdo->pdo, $table, $schema));
 		}
 		if ($pdo instanceof \PDO) {
@@ -154,6 +186,14 @@ class pdb
 		// can't do this in php 5.3: $driver = explode(':', $pdo['pdo'])[0];
 		$driver = explode(':', $pdo['pdo']);
 		$driver = $driver[0];
+
+		// Handle Google Sheets
+		if ($driver == 'googlesheets') {
+			$sheets_config = pdb::connect_googlesheets($pdo);
+			return(new self('googlesheets', NULL, $table, $schema,
+				$sheets_config['service'], $sheets_config['spreadsheet_id'], $sheets_config['sheet_range']));
+		}
+
 		$pdo = pdb::connect_pdo_from_config($pdo);
 		return(new self($driver, $pdo, $table, $schema));
 	}
@@ -229,6 +269,126 @@ class pdb
 
 		return $schema;
 	}
+
+	private function googlesheets_get_schema($table)
+	{
+		$schema = array();
+		try {
+			// Get the first row (headers) from the sheet
+			$range = $this->sheet_range . '!1:1';
+			$response = $this->sheets_service->spreadsheets_values->get(
+				$this->spreadsheet_id,
+				$range
+			);
+			$values = $response->getValues();
+
+			if (empty($values)) {
+				return $schema;
+			}
+
+			$headers = $values[0];
+			foreach ($headers as $header) {
+				// Default to varchar for Google Sheets columns
+				$field = new pdb_field($header, 'varchar(256)');
+				$schema[] = $field;
+			}
+		} catch (\Exception $e) {
+			// Sheet doesn't exist or is empty
+			return $schema;
+		}
+
+		return $schema;
+	}
+
+	private function googlesheets_create_table($table, $schema)
+	{
+		if (!$schema) {
+			throw new \Exception('Cannot create sheet with empty schema');
+		}
+
+		try {
+			// First, try to create a new sheet if it doesn't exist
+			$requests = array(
+				new \Google_Service_Sheets_Request(array(
+					'addSheet' => array(
+						'properties' => array(
+							'title' => $this->sheet_range
+						)
+					)
+				))
+			);
+
+			$batchUpdateRequest = new \Google_Service_Sheets_BatchUpdateSpreadsheetRequest(array(
+				'requests' => $requests
+			));
+
+			$this->sheets_service->spreadsheets->batchUpdate(
+				$this->spreadsheet_id,
+				$batchUpdateRequest
+			);
+		} catch (\Exception $e) {
+			// Sheet might already exist, that's okay
+		}
+
+		// Write the header row
+		$headers = array();
+		foreach ($schema as $field) {
+			$headers[] = $field->field;
+		}
+
+		$range = $this->sheet_range . '!A1';
+		$values = array($headers);
+		$body = new \Google_Service_Sheets_ValueRange(array(
+			'values' => $values
+		));
+
+		$params = array(
+			'valueInputOption' => 'RAW'
+		);
+
+		$this->sheets_service->spreadsheets_values->update(
+			$this->spreadsheet_id,
+			$range,
+			$body,
+			$params
+		);
+	}
+
+	private function googlesheets_add_schema($table, $field)
+	{
+		// Get current headers
+		$range = $this->sheet_range . '!1:1';
+		$response = $this->sheets_service->spreadsheets_values->get(
+			$this->spreadsheet_id,
+			$range
+		);
+		$values = $response->getValues();
+
+		if (empty($values)) {
+			$headers = array();
+		} else {
+			$headers = $values[0];
+		}
+
+		// Add new column header
+		$headers[] = $field->field;
+
+		// Update the header row
+		$body = new \Google_Service_Sheets_ValueRange(array(
+			'values' => array($headers)
+		));
+
+		$params = array(
+			'valueInputOption' => 'RAW'
+		);
+
+		$this->sheets_service->spreadsheets_values->update(
+			$this->spreadsheet_id,
+			$range,
+			$body,
+			$params
+		);
+	}
 	private function generic_add_schema($table, $field)
 	{
 		$result=$this->pdo->query('ALTER TABLE '.$table.' ADD '.$field->definition().';');
@@ -293,12 +453,15 @@ class pdb
 		}
 	}
 
-	public function __construct($driver, $pdo, $table, $schema)
+	public function __construct($driver, $pdo, $table, $schema, $sheets_service = NULL, $spreadsheet_id = NULL, $sheet_range = NULL)
 	{
 		$this->driver = $driver;
 		$this->pdo = $pdo;
 		$this->table = $table;
 		$this->schema = NULL;
+		$this->sheets_service = $sheets_service;
+		$this->spreadsheet_id = $spreadsheet_id;
+		$this->sheet_range = $sheet_range ? $sheet_range : $table;
 		if ($table) {
 			if ($schema) {
 				$this->confirm_schema($schema);
@@ -324,13 +487,231 @@ class pdb
 		}
 		return $values;
 	}
+
+	private function googlesheets_insert($record)
+	{
+		// Get headers to determine column order
+		$headers = $this->googlesheets_get_headers();
+
+		// Build row data in same order as headers
+		$row = array();
+		foreach ($headers as $header) {
+			$row[] = isset($record[$header]) ? $record[$header] : '';
+		}
+
+		// Append the row
+		$range = $this->sheet_range . '!A:A';
+		$body = new \Google_Service_Sheets_ValueRange(array(
+			'values' => array($row)
+		));
+
+		$params = array(
+			'valueInputOption' => 'RAW'
+		);
+
+		$this->sheets_service->spreadsheets_values->append(
+			$this->spreadsheet_id,
+			$range,
+			$body,
+			$params
+		);
+	}
+
+	private function googlesheets_get_headers()
+	{
+		$range = $this->sheet_range . '!1:1';
+		$response = $this->sheets_service->spreadsheets_values->get(
+			$this->spreadsheet_id,
+			$range
+		);
+		$values = $response->getValues();
+		return empty($values) ? array() : $values[0];
+	}
+
+	private function googlesheets_get_all_data()
+	{
+		$range = $this->sheet_range;
+		$response = $this->sheets_service->spreadsheets_values->get(
+			$this->spreadsheet_id,
+			$range
+		);
+		return $response->getValues();
+	}
+
+	private function googlesheets_records($where = array(), $like = FALSE)
+	{
+		$data = $this->googlesheets_get_all_data();
+		if (empty($data)) {
+			return array();
+		}
+
+		$headers = array_shift($data); // Remove header row
+		$records = array();
+
+		foreach ($data as $row) {
+			$record = array();
+			foreach ($headers as $index => $header) {
+				$record[$header] = isset($row[$index]) ? $row[$index] : '';
+			}
+
+			// Apply WHERE filter
+			$match = true;
+			foreach ($where as $key => $value) {
+				if (!isset($record[$key])) {
+					$match = false;
+					break;
+				}
+				if ($like) {
+					if (strpos($record[$key], $value) === false) {
+						$match = false;
+						break;
+					}
+				} else {
+					if ($record[$key] != $value) {
+						$match = false;
+						break;
+					}
+				}
+			}
+
+			if ($match) {
+				$records[] = $record;
+			}
+		}
+
+		return $records;
+	}
+
+	private function googlesheets_update($where, $record)
+	{
+		$data = $this->googlesheets_get_all_data();
+		if (empty($data)) {
+			return;
+		}
+
+		$headers = $data[0];
+		$updated = false;
+
+		for ($i = 1; $i < count($data); $i++) {
+			$row = $data[$i];
+			$rowRecord = array();
+			foreach ($headers as $index => $header) {
+				$rowRecord[$header] = isset($row[$index]) ? $row[$index] : '';
+			}
+
+			// Check if this row matches WHERE clause
+			$match = true;
+			foreach ($where as $key => $value) {
+				if (!isset($rowRecord[$key]) || $rowRecord[$key] != $value) {
+					$match = false;
+					break;
+				}
+			}
+
+			if ($match) {
+				// Update this row
+				foreach ($record as $key => $value) {
+					$colIndex = array_search($key, $headers);
+					if ($colIndex !== false) {
+						$data[$i][$colIndex] = $value;
+					}
+				}
+				$updated = true;
+			}
+		}
+
+		if ($updated) {
+			// Write back all data
+			$range = $this->sheet_range . '!A1';
+			$body = new \Google_Service_Sheets_ValueRange(array(
+				'values' => $data
+			));
+
+			$params = array(
+				'valueInputOption' => 'RAW'
+			);
+
+			$this->sheets_service->spreadsheets_values->update(
+				$this->spreadsheet_id,
+				$range,
+				$body,
+				$params
+			);
+		}
+	}
+
+	private function googlesheets_delete($where)
+	{
+		$data = $this->googlesheets_get_all_data();
+		if (empty($data)) {
+			return;
+		}
+
+		$headers = $data[0];
+		$newData = array($headers); // Keep headers
+
+		for ($i = 1; $i < count($data); $i++) {
+			$row = $data[$i];
+			$rowRecord = array();
+			foreach ($headers as $index => $header) {
+				$rowRecord[$header] = isset($row[$index]) ? $row[$index] : '';
+			}
+
+			// Check if this row matches WHERE clause
+			$match = true;
+			foreach ($where as $key => $value) {
+				if (!isset($rowRecord[$key]) || $rowRecord[$key] != $value) {
+					$match = false;
+					break;
+				}
+			}
+
+			// Only keep rows that DON'T match (delete matching rows)
+			if (!$match) {
+				$newData[] = $row;
+			}
+		}
+
+		// Clear the sheet and write back filtered data
+		$range = $this->sheet_range;
+		$clearRequest = new \Google_Service_Sheets_ClearValuesRequest();
+		$this->sheets_service->spreadsheets_values->clear(
+			$this->spreadsheet_id,
+			$range,
+			$clearRequest
+		);
+
+		// Write back the filtered data
+		$range = $this->sheet_range . '!A1';
+		$body = new \Google_Service_Sheets_ValueRange(array(
+			'values' => $newData
+		));
+
+		$params = array(
+			'valueInputOption' => 'RAW'
+		);
+
+		$this->sheets_service->spreadsheets_values->update(
+			$this->spreadsheet_id,
+			$range,
+			$body,
+			$params
+		);
+	}
+
 	public function insert($record)
 	{
+		if ($this->driver == 'googlesheets') {
+			return $this->googlesheets_insert($record);
+		}
 		$stmt=$this->pdo->prepare('INSERT INTO '.$this->table.' ('.implode(',', array_keys($record)).') VALUES('.$this->prepare_fields($record, ':%').');');
 		$result = $stmt->execute($this->prepare_values($record));
 	}
 	public function records($where=array(), $like=FALSE)
 	{
+		if ($this->driver == 'googlesheets') {
+			return $this->googlesheets_records($where, $like);
+		}
 		if ($like) {
 			$pattern='% LIKE :%';
 		} else {
@@ -353,11 +734,17 @@ class pdb
 	}
 	public function delete($where)
 	{
+		if ($this->driver == 'googlesheets') {
+			return $this->googlesheets_delete($where);
+		}
 		$stmt=$this->pdo->prepare('DELETE FROM '.$this->table.' WHERE '.$this->prepare_fields($where, '% = :%', ' AND ').';');
 		$stmt->execute($this->prepare_values($where));
 	}
 	public function update($where, $record)
 	{
+		if ($this->driver == 'googlesheets') {
+			return $this->googlesheets_update($where, $record);
+		}
 		$stmt=$this->pdo->prepare('UPDATE '.$this->table.
 			' SET '.$this->prepare_fields($record, '% = :R%').
 			' WHERE '.$this->prepare_fields($where, '% = :W%', ' AND ').';');
